@@ -2,9 +2,13 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 
 # server-context containing the core server logic, used by llama-server and CLI
 
+option(LLAMA_ARK_POWER_CORE "Enable Ark power-core integration in llama-server" OFF)
+
 set(TARGET server-context)
 
 add_library(${TARGET} STATIC
+    ark-power.cpp
+    ark-power.h
     server-chat.cpp
     server-chat.h
     server-task.cpp
@@ -41,6 +45,15 @@ target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
 target_link_libraries(${TARGET} PRIVATE vendor::hash)
+if (LLAMA_ARK_POWER_CORE)
+    target_compile_definitions(${TARGET} PUBLIC ARK_POWER_CORE=1)
+    if (ARK_POWER_CORE_INCLUDE_DIR)
+        target_include_directories(${TARGET} PUBLIC ${ARK_POWER_CORE_INCLUDE_DIR})
+    endif()
+    if (ARK_POWER_CORE_TARGET)
+        target_link_libraries(${TARGET} PUBLIC ${ARK_POWER_CORE_TARGET})
+    endif()
+endif()
 
 # llama-server-impl: server logic, reusable by app
 

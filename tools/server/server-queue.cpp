@@ -110,6 +110,7 @@ void server_queue::pop_deferred_tasks(int id_slot) {
 
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    req_enter_sleeping = false;
     if (sleeping) {
         if (!req_stop_sleeping) {
             QUE_DBG("%s", "requesting to stop sleeping\n");
@@ -118,10 +119,42 @@ void server_queue::wait_until_no_sleep() {
         }
         QUE_DBG("%s", "waiting until no sleep\n");
         condition_tasks.wait(lock, [&]{
-            return !sleeping;
+            return !sleeping || !running;
         });
     }
     n_inflight++;
+}
+
+bool server_queue::request_sleep_and_wait() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (!running) {
+        return false;
+    }
+    if (sleeping) {
+        return true;
+    }
+    req_enter_sleeping = true;
+    condition_tasks.notify_all();
+    condition_tasks.wait(lock, [&]{
+        return sleeping || !running;
+    });
+    return sleeping;
+}
+
+bool server_queue::request_wake_and_wait() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (!running) {
+        return false;
+    }
+    req_enter_sleeping = false;
+    if (sleeping) {
+        req_stop_sleeping = true;
+        condition_tasks.notify_all();
+        condition_tasks.wait(lock, [&]{
+            return !sleeping || !running;
+        });
+    }
+    return running && !sleeping;
 }
 
 void server_queue::release_inflight() {
@@ -289,11 +322,24 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
-        if (idle_sleep_ms < 0 || n_inflight > 0) {
+        if (n_inflight > 0) {
+            return false;
+        }
+        if (req_enter_sleeping) {
+            return true;
+        }
+        int64_t eff_idle_ms = idle_sleep_ms;
+        if (callback_idle_sleep_ms) {
+            const int64_t dyn_ms = callback_idle_sleep_ms();
+            if (dyn_ms >= 0) {
+                eff_idle_ms = dyn_ms;
+            }
+        }
+        if (eff_idle_ms < 0) {
             return false;
         }
         int64_t now = ggml_time_ms();
-        return (now - time_last_task) >= idle_sleep_ms;
+        return (now - time_last_task) >= eff_idle_ms;
     };
 
     while (true) {
@@ -327,10 +373,12 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             if (should_sleep()) {
                 QUE_INF("%s", "entering sleeping state\n");
                 sleeping = true;
+                req_enter_sleeping = false;
                 // Call order cb0 -> cb1 -> cb{N}
                 for (auto & cb : callback_sleeping_state) {
                     cb(true);
                 }
+                condition_tasks.notify_all(); // notify request_sleep_and_wait()
                 req_stop_sleeping = false;
                 // wait until we are requested to exit sleeping state
                 condition_tasks.wait(lock, [&]{
@@ -352,9 +400,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
+                    return (!queue_tasks.empty() || !running || req_enter_sleeping);
                 });
-                if (res) {
+                if (res && (!queue_tasks.empty() || !running)) {
                     break; // new task arrived or terminate
                 }
                 // otherwise, loop again to check sleeping condition

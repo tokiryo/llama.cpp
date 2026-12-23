@@ -144,6 +144,11 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t get_power_status;
+    server_http_context::handler_t post_power_profile;
+    server_http_context::handler_t post_power_control;
+    server_http_context::handler_t post_engine_unload;
+    server_http_context::handler_t post_engine_load;
 
     // to be used in router mode
     json get_model_info() const;

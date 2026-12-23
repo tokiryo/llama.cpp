@@ -245,6 +245,23 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
 
+    // Ark power-core & engine lifecycle routes
+    if (routes.get_power_status) {
+        ctx_http.get ("/v1/power/status",      ex_wrapper(routes.get_power_status));
+    }
+    if (routes.post_power_profile) {
+        ctx_http.post("/v1/power/profile",     ex_wrapper(routes.post_power_profile));
+    }
+    if (routes.post_power_control) {
+        ctx_http.post("/v1/power/control",     ex_wrapper(routes.post_power_control));
+    }
+    if (routes.post_engine_unload) {
+        ctx_http.post("/v1/engine/unload",     ex_wrapper(routes.post_engine_unload));
+    }
+    if (routes.post_engine_load) {
+        ctx_http.post("/v1/engine/load",       ex_wrapper(routes.post_engine_load));
+    }
+
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();
 }

@@ -17,6 +17,7 @@ private:
     int id = 0;
     bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
+    bool req_enter_sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
@@ -46,6 +47,7 @@ private:
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
+    std::function<int64_t(void)>              callback_idle_sleep_ms;
 
 public:
     ~server_queue() { worker_stop(); }
@@ -79,6 +81,35 @@ public:
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return sleeping;
     }
+
+    bool is_busy() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return n_inflight > 0 || !queue_tasks.empty();
+    }
+
+    double idle_seconds() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (n_inflight > 0 || !queue_tasks.empty()) {
+            return 0.0;
+        }
+        const int64_t now = ggml_time_ms();
+        return now > time_last_task ? static_cast<double>(now - time_last_task) / 1000.0 : 0.0;
+    }
+
+    bool has_dynamic_sleep() const {
+        return static_cast<bool>(callback_idle_sleep_ms);
+    }
+
+    void set_idle_sleep_ms_provider(std::function<int64_t(void)> callback) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        callback_idle_sleep_ms = std::move(callback);
+    }
+
+    // Request immediate transition into sleeping state (model unload) once idle and wait until complete.
+    bool request_sleep_and_wait();
+
+    // Wake from sleeping state (model reload) if sleeping and wait until ready.
+    bool request_wake_and_wait();
 
     // end the start_loop routine
     void terminate();

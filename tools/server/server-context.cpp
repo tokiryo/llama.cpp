@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "ark-power.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -1108,6 +1109,7 @@ struct server_context_impl {
     friend struct server_context;
 
 public:
+    ark_power_bridge ark_power;
     // only use these pointers outside of this class:
     //  - when not in sleeping state
     //  - and, with thread-safe APIs (e.g., tokenizer calls)
@@ -1329,6 +1331,17 @@ private:
         load_progress_data load_progress_spec  (this, "spec_model");
 
         const bool is_resume = sleeping;
+
+        if (!is_resume && !ark_power.is_enabled()) {
+            const double cli_idle_s = params.sleep_idle_seconds >= 0
+                ? static_cast<double>(params.sleep_idle_seconds)
+                : -1.0;
+            if (ark_power.init(cli_idle_s)) {
+                queue_tasks.set_idle_sleep_ms_provider([this]() -> int64_t {
+                    return ark_power.idle_sleep_ms();
+                });
+            }
+        }
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
@@ -3929,13 +3942,22 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            int32_t eff_batch = n_batch;
+            bool ark_need_sync = false;
+            if (ark_power.is_enabled() && !params_base.embedding && off < batch.size() && batch.tokens[off].is_prompt) {
+                int32_t rem_prompt = 0;
+                for (int32_t k = off; k < batch.size(); ++k) {
+                    if (batch.tokens[k].is_prompt) rem_prompt++;
+                }
+                eff_batch = ark_power.begin_prefill_chunk(n_batch, rem_prompt, batch.size(), ark_need_sync);
+            }
+            const int32_t n_tokens = std::min(eff_batch, batch.size() - off);
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off);
+                bool ok = decode(n_batch, off, ark_need_sync);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -5062,7 +5084,7 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off) {
+    bool decode(int32_t & n_batch, int32_t off, bool ark_need_sync = false) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -5089,17 +5111,43 @@ private:
         }
 
         bool has_output = false;
+        int32_t ark_n_prompt = 0;
+        int32_t ark_n_gen = 0;
+        int32_t ark_max_ctx = 0;
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
+            if (batch.tokens[i].is_prompt) {
+                ark_n_prompt++;
+            } else {
+                ark_n_gen++;
+            }
+            const int id_slot = batch.tokens[i].id_slot;
+            if (id_slot >= 0 && id_slot < (int) slots.size()) {
+                ark_max_ctx = std::max(ark_max_ctx, (int32_t) slots[id_slot].prompt.n_tokens());
+            }
+        }
+
+        if (ark_power.is_enabled() && ark_n_gen > 0) {
+            ark_power.begin_decode_step(ark_max_ctx);
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            const int64_t t_ark_0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            if (ret == 0 && (has_output || ark_need_sync)) {
                 llama_synchronize(ctx_tgt);
+            }
+            if (ret == 0 && ark_power.is_enabled()) {
+                const double gpu_s = static_cast<double>(ggml_time_us() - t_ark_0) * 1e-6;
+                if (ark_n_prompt > 0) {
+                    ark_power.pace_prefill_chunk(gpu_s, ark_n_prompt);
+                }
+                if (ark_n_gen > 0) {
+                    ark_power.pace_decode_step(gpu_s, ark_n_gen);
+                }
             }
         });
 
@@ -5625,6 +5673,7 @@ void server_context::start_loop() {
 }
 
 void server_context::terminate() {
+    impl->ark_power.shutdown();
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
 }
@@ -5704,7 +5753,7 @@ struct server_res_generator : server_res_spipe {
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
         // fast path in case sleeping is disabled
-        bypass_sleep |= sleep_idle_seconds < 0;
+        bypass_sleep |= (sleep_idle_seconds < 0 && !queue_tasks.has_dynamic_sleep());
         if (!bypass_sleep) {
             queue_tasks.wait_until_no_sleep();
             queue_awake = &queue_tasks;
@@ -5745,6 +5794,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task_response_type res_type,
             const common_chat_session & chat_session) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
+
+    if (ctx_server.ark_power.is_enabled() && ctx_server.ark_power.should_reject_new_requests()) {
+        auto res_rej = create_response(true);
+        res_rej->status = 503;
+        res_rej->data = safe_json_to_str({
+            {"error", {
+                {"code", 503},
+                {"message", "memory pressure critical: new requests temporarily rejected"},
+                {"type", "server_overloaded"}
+            }}
+        });
+        return res_rej;
+    }
 
     auto res = create_response();
     auto completion_id = gen_chatcmplid();
@@ -6185,16 +6247,111 @@ void server_routes::init_routes() {
     // IMPORTANT: all lambda functions must start with create_response()
     // this is to ensure that the server_res_generator can handle sleeping case correctly
 
-    this->get_health = [this](const server_http_req &) {
+    auto build_ark_state = [this]() -> ark_power_bridge::runtime_state {
+        ark_power_bridge::runtime_state st;
+        const bool is_sleeping = queue_tasks.is_sleeping();
+        st.loaded        = !is_sleeping;
+        st.busy          = queue_tasks.is_busy();
+        st.dspark_loaded = false;
+        st.idle_s        = queue_tasks.idle_seconds();
+        if (meta) {
+            st.model_id = meta->model_name;
+            st.ctx_cap  = meta->slot_n_ctx > 0 ? static_cast<uint32_t>(meta->slot_n_ctx) : 0u;
+        }
+        return st;
+    };
+
+    this->get_health = [this, build_ark_state](const server_http_req &) {
         // error and loading states are handled by middleware
         auto res = create_response(true);
-
-        // this endpoint can be accessed during sleeping
-        // the next LOC is to avoid someone accidentally use ctx_server
-        bool ctx_server; // do NOT delete this line
-        GGML_UNUSED(ctx_server);
-
+        if (ctx_server.ark_power.is_enabled()) {
+            res->status = 200;
+            res->data = ctx_server.ark_power.build_health_json(build_ark_state());
+            return res;
+        }
         res->ok({{"status", "ok"}});
+        return res;
+    };
+
+    this->get_power_status = [this, build_ark_state](const server_http_req &) {
+        auto res = create_response(true);
+        res->status = ctx_server.ark_power.is_enabled() ? 200 : 503;
+        res->data = ctx_server.ark_power.build_power_status_json(build_ark_state());
+        return res;
+    };
+
+    this->post_power_profile = [this, build_ark_state](const server_http_req & req) {
+        auto res = create_response(true);
+        const json body = json::parse(req.body.empty() ? "{}" : req.body);
+        if (!body.contains("profile") || !body["profile"].is_string()) {
+            res->error(format_error_response("missing string field 'profile'", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        std::string err;
+        if (!ctx_server.ark_power.apply_profile(body["profile"].get<std::string>(), err)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        res->status = 200;
+        res->data = ctx_server.ark_power.build_power_status_json(build_ark_state());
+        return res;
+    };
+
+    this->post_power_control = [this, build_ark_state](const server_http_req & req) {
+        auto res = create_response(true);
+        std::string err;
+        if (!ctx_server.ark_power.apply_control_json(req.body, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        res->status = 200;
+        res->data = ctx_server.ark_power.build_power_status_json(build_ark_state());
+        return res;
+    };
+
+    this->post_engine_unload = [this](const server_http_req &) {
+        auto res = create_response(true);
+        const int64_t t0 = ggml_time_us();
+        const bool ok = queue_tasks.request_sleep_and_wait();
+        const double unload_ms = static_cast<double>(ggml_time_us() - t0) / 1000.0;
+        if (!ok) {
+            res->error(format_error_response("failed to unload model", ERROR_TYPE_SERVER));
+            return res;
+        }
+        double gpu_mib = 0.0, phys_mib = 0.0;
+        ctx_server.ark_power.query_memory_mib(gpu_mib, phys_mib);
+        res->ok({
+            {"status", "unloaded"},
+            {"loaded", false},
+            {"gpu_allocated_mib", gpu_mib},
+            {"phys_footprint_mib", phys_mib},
+            {"unload_ms", unload_ms},
+        });
+        return res;
+    };
+
+    this->post_engine_load = [this, build_ark_state](const server_http_req &) {
+        auto res = create_response(true);
+        const int64_t t0 = ggml_time_us();
+        const bool ok = queue_tasks.request_wake_and_wait();
+        const double load_ms = static_cast<double>(ggml_time_us() - t0) / 1000.0;
+        if (!ok) {
+            res->error(format_error_response("failed to load model", ERROR_TYPE_SERVER));
+            return res;
+        }
+        const auto st = build_ark_state();
+        double gpu_mib = 0.0, phys_mib = 0.0;
+        ctx_server.ark_power.query_memory_mib(gpu_mib, phys_mib);
+        res->ok({
+            {"status", "loaded"},
+            {"loaded", true},
+            {"model", st.model_id},
+            {"ctx_cap", st.ctx_cap},
+            {"dspark_loaded", false},
+            {"gpu_allocated_mib", gpu_mib},
+            {"phys_footprint_mib", phys_mib},
+            {"load_ms", load_ms},
+        });
         return res;
     };
 
