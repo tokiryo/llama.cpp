@@ -114,7 +114,7 @@ int32_t ark_power_bridge::begin_prefill_chunk(int32_t requested_n_batch,
     }
     need_sync_out = (!last_prefill_dec_.bypass_sleep) &&
                     (last_prefill_dec_.pp_duty < 0.999 || last_prefill_dec_.pause_s > 0.0);
-    if (last_prefill_dec_.ubatch > 0 && last_prefill_dec_.ubatch < requested_n_batch) {
+    if (need_sync_out && last_prefill_dec_.ubatch > 0 && last_prefill_dec_.ubatch < requested_n_batch) {
         return std::max<int32_t>(1, last_prefill_dec_.ubatch);
     }
     return requested_n_batch;
